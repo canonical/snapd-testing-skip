@@ -1,0 +1,6 @@
+spread-task: tests/regression/lp-1866095
+skip-until: 2026-12-07
+skip-reason: |
+  The test does not work with pkgproxy. There are a couple PRs up to fix:
+  https://github.com/canonical/snapd/pull/18094
+  https://github.com/canonical/snapd/pull/17944
