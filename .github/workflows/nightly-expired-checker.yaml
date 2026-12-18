@@ -5,6 +5,10 @@ on:
     - cron: '0 2 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: nightly-expired-checker
+  cancel-in-progress: false
+
 jobs:
   check-expired:
     runs-on: ubuntu-latest
@@ -16,6 +20,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Install yq
         run: sudo apt install -y yq
@@ -25,13 +31,70 @@ jobs:
           git config user.name "GitHub Actions Bot"
           git config user.email "actions@github.com"
       
+      - name: Reuse open skip-removal PR
+        id: open-pr
+        run: |
+          pr_data=$(gh pr list \
+            --state open \
+            --limit 100 \
+            --json number,title,createdAt,headRefName,headRepositoryOwner,headRepository \
+            --jq '[.[]
+                   | select(.title | startswith("Remove expired test skips"))
+                   | select(.headRefName | startswith("chore/remove-file-"))
+                   | {createdAt, number, headRefName,
+                      head: ((.headRepositoryOwner.login // "") + "/" + (.headRepository.name // ""))}]
+                  | sort_by(.createdAt) | reverse
+                  | .[]
+                  | [.number, .headRefName, .head] | @tsv')
+
+          number=
+          branch=
+          while IFS=$'\t' read -r pr_number pr_branch pr_head; do
+            if [ -z "$pr_number" ]; then
+              continue
+            fi
+            if [ "$pr_head" = "$GITHUB_REPOSITORY" ]; then
+              number="$pr_number"
+              branch="$pr_branch"
+              break
+            fi
+          done <<< "$pr_data"
+
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$number" ]; then
+            echo "Reusing open PR #$number on $branch"
+            gh pr checkout "$number" -b "$branch"
+            git fetch origin main
+            if ! git merge --no-edit origin/main; then
+              # Keep modified skips from main. The expiration check evaluates them again.
+              while IFS= read -r -d '' entry; do
+                if [[ "$entry" == "DU skip/"*.yaml ]]; then
+                  file="${entry:3}"
+                  git restore --source=origin/main --staged --worktree -- "$file"
+                fi
+              done < <(git status --porcelain=v1 -z --untracked-files=no)
+
+              if ! git rev-parse --verify -q MERGE_HEAD > /dev/null ||
+                 ! git diff --quiet --diff-filter=U; then
+                echo "cannot merge main into PR #$number; resolve the conflict manually" >&2
+                git merge --abort || true
+                exit 1
+              fi
+              git commit --no-edit
+            fi
+          fi
+
       - name: Check skips
         id: file-check
         run: |
           if ! [ -d skip ]; then
             exit 0
           fi
-          echo "expired=false" >> $GITHUB_OUTPUT
+
+          expired=false
+          shopt -s nullglob
           for file in "skip/"*; do
             expire=$(yq -r '."skip-until"' "$file")
             today=$(date "+%Y-%m-%d")
@@ -39,16 +102,17 @@ jobs:
                 echo "Removing $file with expiration date $expire"
                 git rm "$file"
                 git commit -m "chore: remove $file"
-                echo "expired=true" >> $GITHUB_OUTPUT
+                expired=true
             else
                 echo "$file still valid:"
                 echo "- expiration date: $expire"
                 echo "- today's date: $today"
             fi
           done
+          echo "expired=$expired" >> "$GITHUB_OUTPUT"
 
       - name: Create branch
-        if: ${{ steps.file-check.outputs.expired == 'true' }}
+        if: ${{ steps.file-check.outputs.expired == 'true' && steps.open-pr.outputs.number == '' }}
         id: create-branch
         run: |
           BRANCH="chore/remove-file-$(date +%s)-${{ github.run_number }}"
@@ -56,8 +120,19 @@ jobs:
           git push --set-upstream origin "$BRANCH"
           echo "branch=$BRANCH" >> $GITHUB_OUTPUT
 
+      - name: Push update to open PR
+        if: ${{ steps.open-pr.outputs.number != '' }}
+        env:
+          PR_BRANCH: ${{ steps.open-pr.outputs.branch }}
+          PR_NUMBER: ${{ steps.open-pr.outputs.number }}
+        run: |
+          git push origin "HEAD:$PR_BRANCH"
+          if git diff --quiet origin/main HEAD; then
+            gh pr close "$PR_NUMBER" --comment "No skip removals remain after updating from main."
+          fi
+
       - name: Open PR
-        if: ${{ steps.file-check.outputs.expired == 'true' }}
+        if: ${{ steps.file-check.outputs.expired == 'true' && steps.open-pr.outputs.number == '' }}
         run: |
           gh pr create \
             --title "Remove expired test skips $(date '+%Y-%m-%d')" \
