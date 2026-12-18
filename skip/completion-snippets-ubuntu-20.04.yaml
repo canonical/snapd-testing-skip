@@ -1,0 +1,7 @@
+spread-task: tests/completion/snippets
+spread-system: ubuntu-20.04-64
+skip-until: 2027-01-18
+skip-reason: |
+  A snap-confine helper can incorrectly treat a transient EPERM as its parent
+  having exited while snap-confine joins the cgroup v1 freezer as root.
+  Fix: https://github.com/canonical/snapd/pull/18184
